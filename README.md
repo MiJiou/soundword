@@ -1,0 +1,130 @@
+# soundword
+
+用 Rust 撰寫的語音轉文字工具：把**錄音檔或影片檔**中說的話轉成文字／字幕。
+
+- **準確**：使用 OpenAI Whisper 模型（預設 `large-v3-turbo`，準確度接近最大的 large-v3），beam search 解碼
+- **快速**：底層為 [whisper.cpp](https://github.com/ggml-org/whisper.cpp)（C/C++ 實作，支援 AVX2/AVX-512、CUDA、Metal、Vulkan），內建 VAD 跳過靜音段
+- **支援任何格式**：mp3, wav, m4a, flac, ogg, opus, mp4, mkv, mov, avi, webm…（透過 ffmpeg 解碼）
+- **中文友善**：自動輸出台灣正體中文（可選香港繁體／簡體），可用提示詞提升人名、術語準確度
+- **多種輸出**：`txt`、`srt`、`vtt` 字幕、`json`、`tsv`
+- 支援 99 種語言、自動偵測語言、可翻譯成英文、一次處理多個檔案
+
+## 安裝
+
+需要：
+1. [Rust](https://rustup.rs/)
+2. `cmake` 與 C/C++ 編譯器（編譯 whisper.cpp 用）
+3. `ffmpeg`（執行時解碼影音用）
+
+```bash
+# Windows
+winget install ffmpeg Kitware.CMake
+# macOS
+brew install ffmpeg cmake
+# Ubuntu / Debian
+sudo apt install ffmpeg cmake build-essential clang
+```
+
+編譯（只用 CPU）：
+
+```bash
+cargo install --path .
+```
+
+有 GPU 時開啟對應加速，速度可快 5~20 倍：
+
+```bash
+cargo install --path . --features cuda     # NVIDIA（需 CUDA Toolkit）
+```
+
+```bash
+cargo install --path . --features metal    # Apple Silicon Mac
+```
+
+```bash
+cargo install --path . --features vulkan   # AMD / Intel / NVIDIA（需 Vulkan SDK）
+```
+
+## 使用
+
+第一次執行會自動下載模型（`large-v3-turbo` 約 1.5 GB），也可以先下載：
+
+```bash
+soundword download
+```
+
+```bash
+# 轉成文字 + SRT 字幕（輸出在原檔旁邊：會議錄音.txt、會議錄音.srt）
+soundword 會議錄音.m4a
+
+# 影片轉字幕，指定中文、輸出到 字幕/ 資料夾
+soundword 影片.mp4 -l zh -f srt,vtt -o 字幕/
+
+# 一次處理多個檔案
+soundword *.mp3 -l en
+
+# 加入專有名詞提示，提升人名、術語準確度
+soundword 訪談.wav -l zh --prompt "受訪者：王小明、陳大文。主題：半導體、台積電"
+
+# 速度優先（greedy 解碼 + 量化模型）
+soundword download large-v3-turbo-q5_0
+soundword 講座.mp3 -m large-v3-turbo-q5_0 --fast
+
+# 列出模型
+soundword models
+```
+
+### 主要參數
+
+| 參數 | 說明 | 預設 |
+|---|---|---|
+| `-m, --model` | 模型名稱或 `.bin` 路徑 | `large-v3-turbo` |
+| `-l, --language` | 語言代碼 `zh` `en` `ja` … 或 `auto` | `auto` |
+| `-f, --format` | 輸出格式，逗號分隔：`txt,srt,vtt,json,tsv` | `txt,srt` |
+| `-o, --output-dir` | 輸出資料夾 | 與輸入檔相同 |
+| `--chinese` | 中文字形 `tw` `hk` `cn` `none` | `tw` |
+| `-p, --prompt` | 提示詞（專有名詞、人名） | |
+| `-b, --beam-size` | beam search 寬度，越大越準越慢 | `5` |
+| `--fast` | greedy 解碼，約快 1.3~2 倍 | |
+| `--normalize` | 音量正規化（音量小、忽大忽小的錄音） | |
+| `--max-len` | 每段字幕最大字元數 | 不限 |
+| `--translate` | 翻譯成英文 | |
+| `--no-vad` | 關閉靜音偵測 | |
+| `-t, --threads` | 執行緒數 | CPU 核心數 |
+| `-q, --quiet` | 不即時顯示辨識結果 | |
+| `--stdout` | 純文字結果同時輸出到標準輸出 | |
+
+環境變數：`SOUNDWORD_MODELS` 指定模型資料夾，`SOUNDWORD_MODEL` 指定預設模型。
+
+## 提升準確度的建議
+
+1. **指定語言**（`-l zh`）：避免語言誤判，也比自動偵測快。
+2. **使用 `--prompt`** 放入會出現的人名、公司名、專業術語。
+3. 用較大的模型：`large-v3-turbo`（推薦）或 `large-v3`（最準、最慢）。
+4. 錄音音量不穩時加 `--normalize`。
+5. 中英夾雜的內容可用 `-l zh`，Whisper 會保留英文單字。
+
+## 模型一覽
+
+| 名稱 | 大小 | 說明 |
+|---|---|---|
+| `tiny` / `base` | 75 / 142 MB | 最快，準確度低，適合測試 |
+| `small` | 466 MB | 速度與準確度平衡 |
+| `medium` | 1.5 GB | 準確度高 |
+| `large-v3` | 2.9 GB | 準確度最高，最慢 |
+| **`large-v3-turbo`** | 1.5 GB | ★ 推薦：接近 large-v3 準確度，速度快很多 |
+| `large-v3-turbo-q8_0` | 834 MB | 8-bit 量化，幾乎無損 |
+| `large-v3-turbo-q5_0` | 547 MB | 5-bit 量化，CPU 上最快的高準確度選擇 |
+
+模型預設存放於：Linux `~/.cache/soundword/models`、macOS `~/Library/Caches/soundword/models`、Windows `%LOCALAPPDATA%\soundword\models`。
+
+## 專案結構
+
+```
+src/
+├── main.rs        命令列介面、批次處理
+├── audio.rs       ffmpeg 解碼成 16 kHz 單聲道 PCM
+├── transcribe.rs  whisper.cpp 辨識、VAD、中文字形轉換
+├── output.rs      txt / srt / vtt / json / tsv 輸出
+└── models.rs      模型清單與下載
+```

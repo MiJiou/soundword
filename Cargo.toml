@@ -1,0 +1,33 @@
+[package]
+name = "soundword"
+version = "0.1.0"
+edition = "2024"
+description = "Fast and accurate speech-to-text for audio and video files (whisper.cpp + Rust)"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+indicatif = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "3"
+whisper-rs = "0.16"
+zhconv = "0.4"
+
+[features]
+default = []
+# GPU acceleration backends (pick one that matches your hardware)
+cuda = ["whisper-rs/cuda"]
+metal = ["whisper-rs/metal"]
+vulkan = ["whisper-rs/vulkan"]
+hipblas = ["whisper-rs/hipblas"]
+coreml = ["whisper-rs/coreml"]
+openblas = ["whisper-rs/openblas"]
+# 多執行緒效能較佳（Linux 建議開啟，需 libgomp）
+openmp = ["whisper-rs/openmp"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

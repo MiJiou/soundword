@@ -1,0 +1,274 @@
+//! soundword — 把錄音檔 / 影片檔中說的話轉成文字。
+//!
+//! 使用 whisper.cpp（OpenAI Whisper 的高效 C/C++ 實作）做語音辨識，
+//! ffmpeg 解碼任意影音格式。
+
+mod audio;
+mod models;
+mod output;
+mod transcribe;
+
+use anyhow::{Result, bail};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use output::Format;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use transcribe::{ChineseScript, Options, Transcriber};
+
+#[derive(Parser)]
+#[command(
+    name = "soundword",
+    version,
+    about = "快速、精準地把錄音檔或影片檔中的語音轉成文字（Whisper）",
+    args_conflicts_with_subcommands = true,
+    after_help = "範例:\n  \
+        soundword 會議錄音.m4a\n  \
+        soundword 影片.mp4 -f srt,txt -o 字幕/\n  \
+        soundword *.mp3 -l en\n  \
+        soundword 訪談.wav --prompt \"人名：王小明、陳大文\"\n  \
+        soundword download large-v3-turbo"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+    #[command(flatten)]
+    args: TranscribeArgs,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// 辨識影音檔（直接寫檔名也可以，不需要這個子命令）
+    #[command(visible_alias = "t")]
+    Transcribe(TranscribeArgs),
+    /// 下載模型
+    Download {
+        /// 模型名稱（見 `soundword models`），預設 large-v3-turbo
+        #[arg(default_value = models::DEFAULT_MODEL)]
+        names: Vec<String>,
+    },
+    /// 列出可用模型與已下載的模型
+    Models,
+}
+
+#[derive(Args, Clone)]
+struct TranscribeArgs {
+    /// 輸入的錄音檔或影片檔（可多個）
+    files: Vec<PathBuf>,
+
+    /// 模型名稱或 .bin 檔案路徑
+    #[arg(short, long, default_value = models::DEFAULT_MODEL, env = "SOUNDWORD_MODEL")]
+    model: String,
+
+    /// 語言代碼：zh, en, ja, ko … 或 auto（自動偵測）。指定語言可提升準確度與速度
+    #[arg(short, long, default_value = "auto")]
+    language: String,
+
+    /// 輸出格式，可用逗號分隔多個：txt, srt, vtt, json, tsv
+    #[arg(short, long, default_value = "txt,srt")]
+    format: String,
+
+    /// 輸出資料夾（預設與輸入檔相同位置）
+    #[arg(short, long)]
+    output_dir: Option<PathBuf>,
+
+    /// 中文字形：tw（台灣正體）、hk、cn（簡體）、none
+    #[arg(long, value_enum, default_value_t = ChineseScript::Tw)]
+    chinese: ChineseScript,
+
+    /// 提示詞：放入專有名詞、人名、術語，可明顯提升這些詞的辨識準確度
+    #[arg(short, long)]
+    prompt: Option<String>,
+
+    /// 翻譯成英文
+    #[arg(long)]
+    translate: bool,
+
+    /// 使用執行緒數（預設為 CPU 核心數）
+    #[arg(short, long)]
+    threads: Option<i32>,
+
+    /// Beam search 寬度，越大越準但越慢；1 = greedy
+    #[arg(short, long, default_value_t = 5)]
+    beam_size: i32,
+
+    /// 快速模式：greedy 解碼（速度約快 2 倍，準確度略降）
+    #[arg(long)]
+    fast: bool,
+
+    /// 關閉 VAD 靜音偵測（預設開啟：跳過靜音、加速並減少幻覺文字）
+    #[arg(long)]
+    no_vad: bool,
+
+    /// 音量正規化（錄音音量小或忽大忽小時建議開啟）
+    #[arg(long)]
+    normalize: bool,
+
+    /// 每段字幕最大字元數（0 = 不限制）
+    #[arg(long, default_value_t = 0)]
+    max_len: i32,
+
+    /// 不使用 GPU
+    #[arg(long)]
+    no_gpu: bool,
+
+    /// 模型不存在時自動下載
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    auto_download: bool,
+
+    /// 不即時顯示辨識結果
+    #[arg(short, long)]
+    quiet: bool,
+
+    /// 同時把純文字結果印到標準輸出
+    #[arg(long)]
+    stdout: bool,
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("錯誤: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Some(Cmd::Transcribe(a)) => transcribe_files(a),
+        Some(Cmd::Download { names }) => {
+            for n in names {
+                models::download_model(&n)?;
+            }
+            models::download_vad()?;
+            Ok(())
+        }
+        Some(Cmd::Models) => {
+            list_models();
+            Ok(())
+        }
+        None => {
+            if cli.args.files.is_empty() {
+                Cli::command().print_help()?;
+                return Ok(());
+            }
+            transcribe_files(cli.args)
+        }
+    }
+}
+
+fn list_models() {
+    let dir = models::models_dir();
+    println!("模型資料夾: {}\n", dir.display());
+    println!("  {:<22} {:>8}  {:<6} 說明", "名稱", "大小", "狀態");
+    for m in models::MODELS {
+        let have = dir.join(format!("ggml-{}.bin", m.name)).is_file();
+        println!(
+            "  {:<22} {:>8}  {:<6} {}",
+            m.name,
+            m.size,
+            if have { "已下載" } else { "" },
+            m.note
+        );
+    }
+}
+
+fn transcribe_files(a: TranscribeArgs) -> Result<()> {
+    if a.files.is_empty() {
+        bail!("請指定至少一個錄音檔或影片檔");
+    }
+    let formats = a
+        .format
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(Format::parse)
+        .collect::<Result<Vec<_>>>()?;
+
+    let model_path = models::resolve_model(&a.model, a.auto_download)?;
+    let vad_model = if a.no_vad {
+        None
+    } else {
+        models::resolve_vad(a.auto_download)?
+    };
+
+    let threads = a.threads.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get() as i32)
+            .unwrap_or(4)
+    });
+    let language = match a.language.to_ascii_lowercase().as_str() {
+        "auto" | "" => None,
+        l => {
+            if whisper_rs::get_lang_id(l).is_none() {
+                bail!("不支援的語言代碼: {l}");
+            }
+            Some(l.to_string())
+        }
+    };
+
+    let opts = Options {
+        language,
+        translate: a.translate,
+        threads,
+        beam_size: if a.fast { 1 } else { a.beam_size },
+        prompt: a.prompt.clone(),
+        chinese: a.chinese,
+        vad_model,
+        live: !a.quiet,
+        max_len: a.max_len,
+    };
+
+    eprintln!("載入模型 {} …", model_path.display());
+    let t0 = Instant::now();
+    let engine = Transcriber::new(&model_path, !a.no_gpu, true)?;
+    eprintln!(
+        "模型載入完成（{:.1}s），使用 {threads} 執行緒",
+        t0.elapsed().as_secs_f64()
+    );
+
+    let total = a.files.len();
+    let mut failed = 0;
+    for (i, file) in a.files.iter().enumerate() {
+        eprintln!("\n[{}/{total}] {}", i + 1, file.display());
+        if let Err(e) = process_one(&engine, file, &a, &opts, &formats) {
+            eprintln!("  ✗ 失敗: {e:#}");
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        bail!("{failed}/{total} 個檔案處理失敗");
+    }
+    Ok(())
+}
+
+fn process_one(
+    engine: &Transcriber,
+    file: &Path,
+    a: &TranscribeArgs,
+    opts: &Options,
+    formats: &[Format],
+) -> Result<()> {
+    let t = Instant::now();
+    let samples = audio::decode(file, a.normalize)?;
+    eprintln!("  解碼完成（{:.1}s）", t.elapsed().as_secs_f64());
+
+    let transcript = engine.transcribe(file, &samples, opts)?;
+
+    let dir = match &a.output_dir {
+        Some(d) => {
+            fs::create_dir_all(d)?;
+            d.clone()
+        }
+        None => file.parent().map(Path::to_path_buf).unwrap_or_default(),
+    };
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    for &fmt in formats {
+        let out = dir.join(format!("{stem}.{}", fmt.ext()));
+        fs::write(&out, output::render(&transcript, fmt))?;
+        eprintln!("  → {}", out.display());
+    }
+    if a.stdout {
+        print!("{}", output::render(&transcript, Format::Txt));
+    }
+    Ok(())
+}
