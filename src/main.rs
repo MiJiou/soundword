@@ -6,9 +6,9 @@
 use anyhow::{Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
+use soundword::models;
 use soundword::output::{self, Format, ts};
 use soundword::transcribe::{ChineseScript, Hooks, Options, Transcriber};
-use soundword::{audio, models};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -100,6 +100,10 @@ struct TranscribeArgs {
     #[arg(long)]
     normalize: bool,
 
+    /// 自動分段長度（分鐘）：長檔案會在接近這個長度、聲音最空白的地方切開分段處理；0 = 不切
+    #[arg(long, default_value_t = 10.0)]
+    chunk_minutes: f64,
+
     /// 每段字幕最大字元數（0 = 不限制）
     #[arg(long, default_value_t = 0)]
     max_len: i32,
@@ -150,6 +154,15 @@ fn run() -> Result<()> {
             }
             transcribe_files(cli.args)
         }
+    }
+}
+
+/// 進度條隱藏時（例如輸出被導向檔案）直接印到 stderr
+fn pb_println(pb: &ProgressBar, line: String) {
+    if pb.is_hidden() {
+        eprintln!("{line}")
+    } else {
+        pb.println(line)
     }
 }
 
@@ -230,6 +243,7 @@ fn transcribe_files(a: TranscribeArgs) -> Result<()> {
         chinese: a.chinese,
         vad_model,
         max_len: a.max_len,
+        chunk_secs: a.chunk_minutes * 60.0,
     };
 
     eprintln!("載入模型 {} …", model_path.display());
@@ -262,10 +276,6 @@ fn process_one(
     opts: &Options,
     formats: &[Format],
 ) -> Result<()> {
-    let t = Instant::now();
-    let samples = audio::decode(file, a.normalize)?;
-    eprintln!("  解碼完成（{:.1}s）", t.elapsed().as_secs_f64());
-
     let pb = ProgressBar::new(100).with_style(
         ProgressStyle::with_template("  {spinner} [{bar:30.green/white}] {pos:>3}% 已用 {elapsed}")
             .unwrap()
@@ -274,21 +284,23 @@ fn process_one(
     pb.enable_steady_tick(Duration::from_millis(120));
     let p1 = pb.clone();
     let p2 = pb.clone();
+    let p3 = pb.clone();
     let hooks = Hooks {
         on_progress: Box::new(move |p| p1.set_position(p as u64)),
         on_segment: (!a.quiet).then(|| {
             Box::new(move |seg: output::Segment| {
-                let line = format!("  [{}] {}", ts(seg.start_ms, '.'), seg.text);
-                if p2.is_hidden() {
-                    eprintln!("{line}")
-                } else {
-                    p2.println(line)
-                }
+                pb_println(&p2, format!("  [{}] {}", ts(seg.start_ms, '.'), seg.text));
             }) as Box<dyn FnMut(output::Segment)>
         }),
         should_abort: None,
+        on_chunk: Some(Box::new(move |i, start, end| {
+            pb_println(
+                &p3,
+                format!("  ── 第 {} 段 {} ~ {}", i + 1, ts(start, '.'), ts(end, '.')),
+            );
+        })),
     };
-    let transcript = engine.transcribe(file, &samples, opts, hooks)?;
+    let transcript = engine.transcribe_file(file, opts, a.normalize, hooks)?;
     pb.finish_and_clear();
     eprintln!(
         "  ✓ 語言: {}，音訊長度 {:.1}s，辨識耗時 {:.1}s（{:.1}x 即時速度）",

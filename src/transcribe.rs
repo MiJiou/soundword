@@ -1,12 +1,15 @@
 //! 語音辨識核心：包裝 whisper.cpp（透過 whisper-rs）。
 
-use crate::audio::SAMPLE_RATE;
+use crate::audio::{self, SAMPLE_RATE};
 use crate::output::{Segment, Transcript};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Instant;
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadParams,
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+    WhisperVadParams,
 };
 use zhconv::{Variant, zhconv};
 
@@ -61,7 +64,15 @@ pub struct Options {
     pub vad_model: Option<PathBuf>,
     /// 每段字幕最大字元數（0 = 不限制）
     pub max_len: i32,
+    /// 自動分段長度（秒）：長檔案會在接近這個長度的最安靜處切開；0 = 不切
+    pub chunk_secs: f64,
 }
+
+/// 每段結尾不採用、交給下一段重做的長度（毫秒）
+const TAIL_MS: i64 = 30_000;
+
+/// 分段回呼：(段落編號, 開始毫秒, 結束毫秒)
+pub type ChunkHook = Box<dyn FnMut(usize, i64, i64)>;
 
 /// 辨識過程的回呼：進度、即時段落、取消
 pub struct Hooks {
@@ -69,6 +80,8 @@ pub struct Hooks {
     pub on_segment: Option<Box<dyn FnMut(Segment)>>,
     /// 回傳 true 代表要中止辨識
     pub should_abort: Option<Box<dyn FnMut() -> bool>>,
+    /// 開始處理第 n 段時呼叫：(段落編號, 開始毫秒, 結束毫秒)
+    pub on_chunk: Option<ChunkHook>,
 }
 
 impl Default for Hooks {
@@ -77,6 +90,7 @@ impl Default for Hooks {
             on_progress: Box::new(|_| {}),
             on_segment: None,
             should_abort: None,
+            on_chunk: None,
         }
     }
 }
@@ -112,15 +126,163 @@ impl Transcriber {
         Ok(Self { ctx })
     }
 
-    pub fn transcribe(
+    /// 辨識整個檔案。長檔案會自動在最安靜的地方切段處理，
+    /// 記憶體用量與檔案長度無關，時間軸會自動接回原始位置。
+    pub fn transcribe_file(
         &self,
         file: &Path,
-        samples: &[f32],
         opt: &Options,
+        normalize: bool,
         hooks: Hooks,
     ) -> Result<Transcript> {
+        let sr = SAMPLE_RATE as usize;
+        let total_samples = audio::probe_duration(file).map(|d| (d * sr as f64) as usize);
+        let mut stream = audio::Stream::open(file, normalize)?;
         let mut state = self.ctx.create_state().context("建立 whisper state 失敗")?;
+        let hooks = Rc::new(RefCell::new(hooks));
 
+        // 每段長度與搜尋切點的範圍（每段最後 25%，最多 2 分鐘）
+        let chunk_len = if opt.chunk_secs > 0.0 {
+            ((opt.chunk_secs * sr as f64) as usize).max(90 * sr)
+        } else {
+            usize::MAX
+        };
+        let search_len = (chunk_len / 4).min(120 * sr);
+        let read_block = 60 * sr;
+
+        let mut language = opt.language.clone();
+        let mut buf: Vec<f32> = Vec::new();
+        let mut offset = 0usize; // buf[0] 在原始音訊中的位置
+        let mut eof = false;
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut index = 0;
+        let t0 = Instant::now();
+
+        loop {
+            // 讀到足夠一段的長度
+            while !eof && buf.len() < chunk_len {
+                let want = read_block.min(chunk_len - buf.len());
+                if stream.read(want, &mut buf)? == 0 {
+                    eof = true;
+                }
+            }
+            if buf.is_empty() {
+                break;
+            }
+            if let Some(abort) = hooks.borrow_mut().should_abort.as_mut()
+                && abort()
+            {
+                bail!("已取消");
+            }
+
+            // 決定切點：檔案結尾就整段處理，否則找最安靜處
+            let cut = if eof {
+                buf.len()
+            } else {
+                crate::split::find_quiet_cut(&buf, buf.len().saturating_sub(search_len))
+            };
+            let offset_ms = (offset as i64 * 1000) / sr as i64;
+            let end_ms = ((offset + cut) as i64 * 1000) / sr as i64;
+            if let Some(f) = hooks.borrow_mut().on_chunk.as_mut() {
+                f(index, offset_ms, end_ms);
+            }
+
+            // 用前一段結尾的文字當提示，讓上下文連貫
+            let tail = segments
+                .iter()
+                .rev()
+                .take(3)
+                .rev()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let base = opt.prompt.clone().or_else(|| {
+                let lang = language.as_deref().or(opt.language.as_deref());
+                (lang == Some("zh") && !opt.translate)
+                    .then(|| opt.chinese.default_prompt().map(str::to_string))
+                    .flatten()
+            });
+            let prompt = match (base, tail.is_empty()) {
+                (Some(b), false) => Some(format!("{b} {tail}")),
+                (Some(b), true) => Some(b),
+                (None, false) => Some(tail),
+                (None, true) => None,
+            };
+
+            // 進度換算成整個檔案的百分比
+            let progress_map = match total_samples {
+                Some(t) if t > 0 => (offset as f64 / t as f64, cut as f64 / t as f64),
+                _ => (0.0, 1.0),
+            };
+
+            // 每段最後 30 秒（Whisper 的最後一個視窗）容易受截斷影響，
+            // 這段時間內開始的句子先不採用，留給下一段從句首重新辨識
+            let hold_from_ms = if eof { i64::MAX } else { end_ms - TAIL_MS };
+            let (mut segs, lang, held) = self.run_chunk(
+                &mut state,
+                &buf[..cut],
+                opt,
+                language.as_deref(),
+                prompt.as_deref(),
+                offset_ms,
+                hold_from_ms,
+                &hooks,
+                progress_map,
+            )?;
+            // 第一段偵測到的語言沿用到後面各段，結果更一致
+            if language.is_none() {
+                language = Some(lang);
+            }
+
+            let mut consumed = cut;
+            let first_held = segs.iter().position(|s| s.start_ms >= hold_from_ms);
+            match first_held {
+                Some(i) if i > 0 => {
+                    let start_ms = (segs[i].start_ms - 200).max(segs[i - 1].end_ms);
+                    consumed = (((start_ms - offset_ms).max(0) as usize) * sr / 1000).min(cut);
+                    segs.truncate(i);
+                }
+                _ => {
+                    // 找不到合適的句首可以接續，就整段採用
+                    if let Some(f) = hooks.borrow_mut().on_segment.as_mut() {
+                        held.into_iter().for_each(&mut *f);
+                    }
+                }
+            }
+            segments.extend(segs);
+
+            buf.drain(..consumed);
+            offset += consumed;
+            index += 1;
+            if eof && buf.is_empty() {
+                break;
+            }
+        }
+        (hooks.borrow_mut().on_progress)(100);
+
+        Ok(Transcript {
+            file: file.display().to_string(),
+            language: language.unwrap_or_else(|| "unknown".into()),
+            duration_sec: offset as f64 / sr as f64,
+            elapsed_sec: t0.elapsed().as_secs_f64(),
+            segments,
+        })
+    }
+
+    /// 辨識一段音訊，回傳（已加上時間偏移的段落, 偵測到的語言, 暫不即時顯示的段尾句子）
+    #[allow(clippy::too_many_arguments)]
+    fn run_chunk(
+        &self,
+        state: &mut WhisperState,
+        samples: &[f32],
+        opt: &Options,
+        language: Option<&str>,
+        prompt: Option<&str>,
+        offset_ms: i64,
+        hold_from_ms: i64,
+        hooks: &Rc<RefCell<Hooks>>,
+        (base, scale): (f64, f64),
+    ) -> Result<(Vec<Segment>, String, Vec<Segment>)> {
         let strategy = if opt.beam_size > 1 {
             SamplingStrategy::BeamSearch {
                 beam_size: opt.beam_size,
@@ -132,7 +294,7 @@ impl Transcriber {
         let mut params = FullParams::new(strategy);
         params.set_n_threads(opt.threads);
         params.set_translate(opt.translate);
-        params.set_language(Some(opt.language.as_deref().unwrap_or("auto")));
+        params.set_language(Some(language.unwrap_or("auto")));
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -145,18 +307,9 @@ impl Transcriber {
             params.set_split_on_word(true);
             params.set_token_timestamps(true);
         }
-
-        let prompt = opt.prompt.clone().or_else(|| {
-            if opt.language.as_deref() == Some("zh") && !opt.translate {
-                opt.chinese.default_prompt().map(str::to_string)
-            } else {
-                None
-            }
-        });
-        if let Some(p) = &prompt {
+        if let Some(p) = prompt {
             params.set_initial_prompt(p);
         }
-
         if let Some(vad) = &opt.vad_model {
             params.set_vad_model_path(vad.to_str());
             let mut vp = WhisperVadParams::new();
@@ -181,39 +334,50 @@ impl Transcriber {
                 _ => s.to_string(),
             }
         };
-        let live_is_zh = opt.language.as_deref() == Some("zh");
+        let live_is_zh = language == Some("zh");
 
-        let duration_sec = samples.len() as f64 / SAMPLE_RATE as f64;
-        let Hooks {
-            mut on_progress,
-            on_segment,
-            should_abort,
-        } = hooks;
-        params.set_progress_callback_safe(move |p: i32| on_progress(p.clamp(0, 100)));
-        if let Some(mut on_segment) = on_segment {
+        let h = hooks.clone();
+        params.set_progress_callback_safe(move |p: i32| {
+            let overall = (base + scale * p.clamp(0, 100) as f64 / 100.0) * 100.0;
+            (h.borrow_mut().on_progress)(overall.clamp(0.0, 99.0) as i32);
+        });
+        // 段尾的句子可能會被捨棄重做，先不即時顯示
+        let held: Rc<RefCell<Vec<Segment>>> = Rc::default();
+        if hooks.borrow().on_segment.is_some() {
+            let h = hooks.clone();
+            let held = held.clone();
             params.set_segment_callback_safe(move |d: whisper_rs::SegmentCallbackData| {
                 let text = convert(&d.text, live_is_zh);
-                if !text.is_empty() && !is_noise(&text) {
-                    // whisper 回傳的時間單位是 10 ms
-                    on_segment(Segment {
-                        start_ms: d.start_timestamp * 10,
-                        end_ms: d.end_timestamp * 10,
-                        text,
-                    });
+                if text.is_empty() || is_noise(&text) {
+                    return;
+                }
+                // whisper 回傳的時間單位是 10 ms
+                let seg = Segment {
+                    start_ms: offset_ms + d.start_timestamp * 10,
+                    end_ms: offset_ms + d.end_timestamp * 10,
+                    text,
+                };
+                if seg.start_ms >= hold_from_ms {
+                    held.borrow_mut().push(seg);
+                } else if let Some(f) = h.borrow_mut().on_segment.as_mut() {
+                    f(seg);
                 }
             });
         }
-        if let Some(abort) = should_abort {
+        if hooks.borrow().should_abort.is_some() {
+            let h = hooks.clone();
+            // 注意：whisper-rs 0.16 的 set_abort_callback_safe 內部把指標轉回 F，
+            // 只有 F 本身是 Box<dyn FnMut() -> bool> 時才正確，否則會記憶體錯誤
+            let abort: Box<dyn FnMut() -> bool> =
+                Box::new(move || h.borrow_mut().should_abort.as_mut().is_some_and(|f| f()));
             params.set_abort_callback_safe(abort);
         }
 
-        let t0 = Instant::now();
         state
             .full(params, samples)
             .context("語音辨識失敗或已取消")?;
-        let elapsed_sec = t0.elapsed().as_secs_f64();
 
-        let language = whisper_rs::get_lang_str(state.full_lang_id_from_state())
+        let lang = whisper_rs::get_lang_str(state.full_lang_id_from_state())
             .unwrap_or("unknown")
             .to_string();
 
@@ -223,24 +387,18 @@ impl Transcriber {
                 .to_str_lossy()
                 .map(|c| c.into_owned())
                 .unwrap_or_default();
-            let text = convert(&raw, language == "zh");
+            let text = convert(&raw, lang == "zh");
             if text.is_empty() || is_noise(&text) {
                 continue;
             }
             segments.push(Segment {
-                start_ms: seg.start_timestamp() * 10,
-                end_ms: seg.end_timestamp() * 10,
+                start_ms: offset_ms + seg.start_timestamp() * 10,
+                end_ms: offset_ms + seg.end_timestamp() * 10,
                 text,
             });
         }
-
-        Ok(Transcript {
-            file: file.display().to_string(),
-            language,
-            duration_sec,
-            elapsed_sec,
-            segments,
-        })
+        let held = std::mem::take(&mut *held.borrow_mut());
+        Ok((segments, lang, held))
     }
 }
 

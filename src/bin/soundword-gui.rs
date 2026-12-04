@@ -7,9 +7,9 @@
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
+use soundword::models;
 use soundword::output::{self, Format, Segment, ts};
 use soundword::transcribe::{ChineseScript, Hooks, Options, Transcriber};
-use soundword::{audio, models};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,6 +58,8 @@ struct Settings {
     vad: bool,
     prompt: String,
     out_dir: Option<PathBuf>,
+    /// 自動分段長度（分鐘），0 = 不切
+    chunk_minutes: f64,
 }
 
 impl Default for Settings {
@@ -72,6 +74,7 @@ impl Default for Settings {
             vad: true,
             prompt: String::new(),
             out_dir: None,
+            chunk_minutes: 10.0,
         }
     }
 }
@@ -94,7 +97,6 @@ enum Status {
     Waiting,
     Downloading(f32),
     LoadingModel,
-    Decoding,
     Transcribing(f32),
     Done { lang: String, secs: f64, dur: f64 },
     Failed(String),
@@ -311,9 +313,10 @@ impl App {
         ui.horizontal(|ui| {
             if (ui.radio_value(&mut same, false, "指定資料夾").clicked()
                 || ui.button("選擇…").clicked())
-                && let Some(d) = rfd::FileDialog::new().pick_folder() {
-                    s.out_dir = Some(d);
-                }
+                && let Some(d) = rfd::FileDialog::new().pick_folder()
+            {
+                s.out_dir = Some(d);
+            }
         });
         if let Some(d) = &s.out_dir {
             ui.small(d.display().to_string());
@@ -329,6 +332,20 @@ impl App {
         );
         ui.add_space(8.0);
 
+        ui.horizontal(|ui| {
+            ui.label("自動分段");
+            ui.add(
+                egui::DragValue::new(&mut s.chunk_minutes)
+                    .range(0.0..=60.0)
+                    .speed(0.5)
+                    .suffix(" 分鐘"),
+            );
+        })
+        .response
+        .on_hover_text(
+            "長檔案會在接近這個長度、聲音最空白的地方自動切開處理，記憶體用量固定。0 = 不切",
+        );
+        ui.add_space(4.0);
         ui.checkbox(&mut s.vad, "靜音偵測（跳過無聲段，較快較準）");
         ui.checkbox(&mut s.normalize, "音量正規化（錄音太小聲時）");
         ui.checkbox(&mut s.fast, "快速模式（稍降準確度）");
@@ -440,7 +457,6 @@ impl App {
                                 job.status,
                                 Status::Downloading(_)
                                     | Status::LoadingModel
-                                    | Status::Decoding
                                     | Status::Transcribing(_)
                             );
                             if !busy && ui.small_button("✖").on_hover_text("移除").clicked() {
@@ -518,10 +534,6 @@ fn status_widget(ui: &mut egui::Ui, st: &Status) {
         Status::LoadingModel => {
             ui.spinner();
             ui.label("載入模型…");
-        }
-        Status::Decoding => {
-            ui.spinner();
-            ui.label("讀取音訊…");
         }
         Status::Transcribing(p) => {
             ui.add(
@@ -603,11 +615,7 @@ fn worker(shared: SharedRef, cancel: Arc<AtomicBool>, settings: Settings, ctx: e
             }
             let engine = engine.as_ref().unwrap();
 
-            // 2. 解碼
-            set_status(idx, Status::Decoding);
-            let samples = audio::decode(&path, settings.normalize)?;
-
-            // 3. 辨識
+            // 2. 解碼 + 辨識（長檔案自動在空白處分段）
             set_status(idx, Status::Transcribing(0.0));
             let opts = Options {
                 language: (settings.language != "auto").then(|| settings.language.clone()),
@@ -620,6 +628,7 @@ fn worker(shared: SharedRef, cancel: Arc<AtomicBool>, settings: Settings, ctx: e
                 chinese: settings.chinese,
                 vad_model: vad.clone().flatten(),
                 max_len: 0,
+                chunk_secs: settings.chunk_minutes * 60.0,
             };
             let (sh1, sh2, c1, c2, cancel2) = (
                 shared.clone(),
@@ -643,8 +652,9 @@ fn worker(shared: SharedRef, cancel: Arc<AtomicBool>, settings: Settings, ctx: e
                     c2.request_repaint();
                 })),
                 should_abort: Some(Box::new(move || cancel2.load(Ordering::SeqCst))),
+                on_chunk: None,
             };
-            let t = engine.transcribe(&path, &samples, &opts, hooks)?;
+            let t = engine.transcribe_file(&path, &opts, settings.normalize, hooks)?;
 
             // 4. 存檔
             let mut formats = settings.formats();
