@@ -203,7 +203,7 @@ impl Transcriber {
                 }
             });
         }
-        if let Some(mut abort) = should_abort {
+        if let Some(abort) = should_abort {
             params.set_abort_callback_safe(abort);
         }
 
