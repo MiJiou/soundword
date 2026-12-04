@@ -3,18 +3,14 @@
 //! 使用 whisper.cpp（OpenAI Whisper 的高效 C/C++ 實作）做語音辨識，
 //! ffmpeg 解碼任意影音格式。
 
-mod audio;
-mod models;
-mod output;
-mod transcribe;
-
 use anyhow::{Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use output::Format;
-use std::fs;
+use indicatif::{ProgressBar, ProgressStyle};
+use soundword::output::{self, Format, ts};
+use soundword::transcribe::{ChineseScript, Hooks, Options, Transcriber};
+use soundword::{audio, models};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
-use transcribe::{ChineseScript, Options, Transcriber};
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
@@ -138,9 +134,9 @@ fn run() -> Result<()> {
         Some(Cmd::Transcribe(a)) => transcribe_files(a),
         Some(Cmd::Download { names }) => {
             for n in names {
-                models::download_model(&n)?;
+                models::download_model(&n, &mut download_bar())?;
             }
-            models::download_vad()?;
+            models::download_vad(&mut download_bar())?;
             Ok(())
         }
         Some(Cmd::Models) => {
@@ -153,6 +149,25 @@ fn run() -> Result<()> {
                 return Ok(());
             }
             transcribe_files(cli.args)
+        }
+    }
+}
+
+/// 終端機下載進度條
+fn download_bar() -> impl FnMut(u64, Option<u64>) {
+    let pb = ProgressBar::new(0).with_style(
+        ProgressStyle::with_template(
+            "{bar:40.cyan/blue} {bytes}/{total_bytes} {bytes_per_sec} 剩餘 {eta}",
+        )
+        .unwrap(),
+    );
+    move |done, total| {
+        if let Some(t) = total {
+            pb.set_length(t);
+        }
+        pb.set_position(done);
+        if total == Some(done) {
+            pb.finish_and_clear();
         }
     }
 }
@@ -184,11 +199,11 @@ fn transcribe_files(a: TranscribeArgs) -> Result<()> {
         .map(Format::parse)
         .collect::<Result<Vec<_>>>()?;
 
-    let model_path = models::resolve_model(&a.model, a.auto_download)?;
+    let model_path = models::resolve_model(&a.model, a.auto_download, &mut download_bar())?;
     let vad_model = if a.no_vad {
         None
     } else {
-        models::resolve_vad(a.auto_download)?
+        models::resolve_vad(a.auto_download, &mut download_bar())?
     };
 
     let threads = a.threads.unwrap_or_else(|| {
@@ -214,7 +229,6 @@ fn transcribe_files(a: TranscribeArgs) -> Result<()> {
         prompt: a.prompt.clone(),
         chinese: a.chinese,
         vad_model,
-        live: !a.quiet,
         max_len: a.max_len,
     };
 
@@ -252,19 +266,39 @@ fn process_one(
     let samples = audio::decode(file, a.normalize)?;
     eprintln!("  解碼完成（{:.1}s）", t.elapsed().as_secs_f64());
 
-    let transcript = engine.transcribe(file, &samples, opts)?;
-
-    let dir = match &a.output_dir {
-        Some(d) => {
-            fs::create_dir_all(d)?;
-            d.clone()
-        }
-        None => file.parent().map(Path::to_path_buf).unwrap_or_default(),
+    let pb = ProgressBar::new(100).with_style(
+        ProgressStyle::with_template("  {spinner} [{bar:30.green/white}] {pos:>3}% 已用 {elapsed}")
+            .unwrap()
+            .progress_chars("█▉▊▋▌▍▎▏ "),
+    );
+    pb.enable_steady_tick(Duration::from_millis(120));
+    let p1 = pb.clone();
+    let p2 = pb.clone();
+    let hooks = Hooks {
+        on_progress: Box::new(move |p| p1.set_position(p as u64)),
+        on_segment: (!a.quiet).then(|| {
+            Box::new(move |seg: output::Segment| {
+                let line = format!("  [{}] {}", ts(seg.start_ms, '.'), seg.text);
+                if p2.is_hidden() {
+                    eprintln!("{line}")
+                } else {
+                    p2.println(line)
+                }
+            }) as Box<dyn FnMut(output::Segment)>
+        }),
+        should_abort: None,
     };
-    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-    for &fmt in formats {
-        let out = dir.join(format!("{stem}.{}", fmt.ext()));
-        fs::write(&out, output::render(&transcript, fmt))?;
+    let transcript = engine.transcribe(file, &samples, opts, hooks)?;
+    pb.finish_and_clear();
+    eprintln!(
+        "  ✓ 語言: {}，音訊長度 {:.1}s，辨識耗時 {:.1}s（{:.1}x 即時速度）",
+        transcript.language,
+        transcript.duration_sec,
+        transcript.elapsed_sec,
+        transcript.duration_sec / transcript.elapsed_sec.max(0.001)
+    );
+
+    for out in output::write_all(&transcript, file, a.output_dir.as_deref(), formats)? {
         eprintln!("  → {}", out.display());
     }
     if a.stdout {

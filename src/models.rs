@@ -1,7 +1,6 @@
 //! 模型管理：模型清單、存放位置、從 Hugging Face 下載。
 
 use anyhow::{Context, Result, bail};
-use indicatif::{ProgressBar, ProgressStyle};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -93,7 +92,7 @@ fn model_file_name(name: &str) -> String {
 
 /// 解析 `--model` 參數：可以是檔案路徑，也可以是模型名稱（例如 large-v3-turbo）。
 /// 名稱對應的模型若尚未下載，會自動下載。
-pub fn resolve_model(spec: &str, auto_download: bool) -> Result<PathBuf> {
+pub fn resolve_model(spec: &str, auto_download: bool, progress: Progress) -> Result<PathBuf> {
     let as_path = Path::new(spec);
     if as_path.is_file() {
         return Ok(as_path.to_path_buf());
@@ -108,11 +107,11 @@ pub fn resolve_model(spec: &str, auto_download: bool) -> Result<PathBuf> {
     if !auto_download {
         bail!("模型 {spec} 尚未下載，請執行：soundword download {spec}\n(或加上 --auto-download)");
     }
-    download_model(spec)
+    download_model(spec, progress)
 }
 
 /// VAD (語音活動偵測) 模型路徑，不存在時自動下載（約 0.9 MB）
-pub fn resolve_vad(auto_download: bool) -> Result<Option<PathBuf>> {
+pub fn resolve_vad(auto_download: bool, progress: Progress) -> Result<Option<PathBuf>> {
     let path = models_dir().join(VAD_FILE);
     if path.is_file() {
         return Ok(Some(path));
@@ -120,23 +119,26 @@ pub fn resolve_vad(auto_download: bool) -> Result<Option<PathBuf>> {
     if !auto_download {
         return Ok(None);
     }
-    download(VAD_URL, &path).map(Some)
+    download(VAD_URL, &path, progress).map(Some)
 }
 
-pub fn download_model(name: &str) -> Result<PathBuf> {
+pub fn download_model(name: &str, progress: Progress) -> Result<PathBuf> {
     if !MODELS.iter().any(|m| m.name == name) {
         eprintln!("警告：{name} 不在內建清單中，仍嘗試下載…");
     }
     let file = model_file_name(name);
     let url = format!("{WHISPER_BASE_URL}/{file}");
-    download(&url, &models_dir().join(file))
+    download(&url, &models_dir().join(file), progress)
 }
 
-pub fn download_vad() -> Result<PathBuf> {
-    download(VAD_URL, &models_dir().join(VAD_FILE))
+pub fn download_vad(progress: Progress) -> Result<PathBuf> {
+    download(VAD_URL, &models_dir().join(VAD_FILE), progress)
 }
 
-fn download(url: &str, dest: &Path) -> Result<PathBuf> {
+/// 下載進度回呼：(已下載 bytes, 總 bytes)
+pub type Progress<'a> = &'a mut dyn FnMut(u64, Option<u64>);
+
+fn download(url: &str, dest: &Path, progress: Progress) -> Result<PathBuf> {
     if dest.is_file() {
         eprintln!("已存在: {}", dest.display());
         return Ok(dest.to_path_buf());
@@ -154,31 +156,22 @@ fn download(url: &str, dest: &Path) -> Result<PathBuf> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok());
 
-    let pb = match total {
-        Some(n) => ProgressBar::new(n).with_style(
-            ProgressStyle::with_template(
-                "{bar:40.cyan/blue} {bytes}/{total_bytes} {bytes_per_sec} 剩餘 {eta}",
-            )
-            .unwrap(),
-        ),
-        None => ProgressBar::new_spinner(),
-    };
-
     let tmp = dest.with_extension("bin.part");
     let mut out = BufWriter::new(File::create(&tmp)?);
     let mut reader = resp.into_body().into_with_config().limit(u64::MAX).reader();
     let mut buf = vec![0u8; 1 << 20];
+    let mut done = 0u64;
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
         out.write_all(&buf[..n])?;
-        pb.inc(n as u64);
+        done += n as u64;
+        progress(done, total);
     }
     out.flush()?;
     drop(out);
-    pb.finish_and_clear();
 
     if let Some(t) = total {
         let got = fs::metadata(&tmp)?.len();

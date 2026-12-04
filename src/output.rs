@@ -3,6 +3,7 @@
 use anyhow::{Result, bail};
 use serde::Serialize;
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Segment {
@@ -18,6 +19,9 @@ pub struct Transcript {
     pub file: String,
     pub language: String,
     pub duration_sec: f64,
+    /// 辨識耗時（秒）
+    #[serde(skip)]
+    pub elapsed_sec: f64,
     pub segments: Vec<Segment>,
 }
 
@@ -51,6 +55,31 @@ impl Format {
             Self::Tsv => "tsv",
         }
     }
+}
+
+/// 將結果依各種格式寫入檔案，回傳寫出的檔案路徑。
+/// `out_dir` 為 None 時寫在輸入檔旁邊。
+pub fn write_all(
+    t: &Transcript,
+    input: &Path,
+    out_dir: Option<&Path>,
+    formats: &[Format],
+) -> Result<Vec<PathBuf>> {
+    let dir = match out_dir {
+        Some(d) => {
+            std::fs::create_dir_all(d)?;
+            d.to_path_buf()
+        }
+        None => input.parent().map(Path::to_path_buf).unwrap_or_default(),
+    };
+    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+    let mut written = Vec::new();
+    for &fmt in formats {
+        let out = dir.join(format!("{stem}.{}", fmt.ext()));
+        std::fs::write(&out, render(t, fmt))?;
+        written.push(out);
+    }
+    Ok(written)
 }
 
 pub fn render(t: &Transcript, fmt: Format) -> String {
@@ -133,6 +162,7 @@ mod tests {
             file: "a.mp3".into(),
             language: "zh".into(),
             duration_sec: 5.0,
+            elapsed_sec: 1.0,
             segments: vec![
                 Segment {
                     start_ms: 0,

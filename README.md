@@ -25,11 +25,13 @@ brew install ffmpeg cmake
 sudo apt install ffmpeg cmake build-essential clang
 ```
 
-編譯（只用 CPU）：
+編譯並安裝（會得到 `soundword` 命令列版與 `soundword-gui` 視窗版兩個程式，只用 CPU）：
 
 ```bash
 cargo install --path .
 ```
+
+Linux 編譯視窗版另外需要：`sudo apt install libxkbcommon-dev libgtk-3-dev`（若編譯時缺少）。
 
 有 GPU 時開啟對應加速，速度可快 5~20 倍：
 
@@ -45,7 +47,23 @@ cargo install --path . --features metal    # Apple Silicon Mac
 cargo install --path . --features vulkan   # AMD / Intel / NVIDIA（需 Vulkan SDK）
 ```
 
-## 使用
+## 視窗版（拖放檔案）
+
+```bash
+soundword-gui
+```
+
+![視窗畫面](docs/screenshot.png)
+
+- **把錄音檔或影片檔拖進視窗**就會自動開始轉換，可一次拖入多個檔案或整個資料夾
+- 也可以**把檔案直接拖到 `soundword-gui` 程式圖示上**（Windows 可在桌面建立捷徑，把檔案拖到捷徑上）
+- 辨識過程中即時顯示文字，完成後可「📋 複製文字」或「📁 開啟資料夾」
+- 左側可選模型、語言、中文字形、輸出格式、輸出位置、提示詞；設定會自動記住
+- 第一次使用會自動下載模型（約 1.5 GB），之後就能離線使用
+
+Linux 執行視窗版需要系統有 `libxkbcommon-x11`（一般桌面環境都已內建）。
+
+## 命令列版
 
 第一次執行會自動下載模型（`large-v3-turbo` 約 1.5 GB），也可以先下載：
 
@@ -122,6 +140,8 @@ soundword models
 
 ```
 src/
+├── bin/soundword-gui.rs  視窗版（拖放檔案）
+├── lib.rs         共用核心
 ├── main.rs        命令列介面、批次處理
 ├── audio.rs       ffmpeg 解碼成 16 kHz 單聲道 PCM
 ├── transcribe.rs  whisper.cpp 辨識、VAD、中文字形轉換
